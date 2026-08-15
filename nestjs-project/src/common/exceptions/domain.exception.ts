@@ -48,3 +48,41 @@ export class TokenReuseDetectedException extends DomainException {
     );
   }
 }
+
+export class VideoNotFoundException extends DomainException {
+  constructor() {
+    super('VIDEO_NOT_FOUND', 404, 'Video not found');
+  }
+}
+
+export class VideoNotOwnedException extends DomainException {
+  constructor() {
+    super('VIDEO_NOT_OWNED', 403, 'Video does not belong to your channel');
+  }
+}
+
+export class UploadAlreadyCompletedException extends DomainException {
+  constructor() {
+    super(
+      'UPLOAD_ALREADY_COMPLETED',
+      409,
+      'Video upload has already been completed',
+    );
+  }
+}
+
+export class UploadPartMismatchException extends DomainException {
+  constructor() {
+    super(
+      'UPLOAD_PART_MISMATCH',
+      400,
+      'Submitted parts do not match the storage multipart upload session',
+    );
+  }
+}
+
+export class VideoNotReadyException extends DomainException {
+  constructor() {
+    super('VIDEO_NOT_READY', 409, 'Video is not ready for streaming yet');
+  }
+}

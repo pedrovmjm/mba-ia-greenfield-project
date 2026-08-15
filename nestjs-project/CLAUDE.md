@@ -34,6 +34,10 @@ docker compose exec nestjs-api npm run start:dev
 Services:
 - `nestjs-api` — NestJS API, port `3000`
 - `db` — PostgreSQL 17, port `5432`, database `streamtube`, user/password `streamtube`
+- `mailpit` — SMTP capture for local email testing, SMTP `1025`, Web UI `8025`
+- `redis` — Redis 7, port `6379` — BullMQ connection backend
+- `minio` — MinIO (S3-compatible object storage), API `9000`, console `9001`, credentials `streamtube` / `streamtube12345`
+- `video-worker` — background video-processing worker (same image as `nestjs-api`, different entrypoint — see "Videos, Object Storage, Queue & Worker" below); no exposed ports
 
 All verification and teardown commands run on the **host machine**:
 
@@ -99,7 +103,9 @@ During active development, run only the tests related to the file being changed 
 
 Commands that never exit (dev server, watch modes) must be run in background in the Bash tool — otherwise the agent blocks indefinitely waiting for the process to return.
 
-This applies to: `start:dev`, `start:prod`, `test:watch`, and any other persistent process.
+This applies to: `start:dev`, `start:prod`, `start:worker`, `start:worker:prod`, `test:watch`, and any other persistent process.
+
+The `video-worker` Compose service runs `npm run start:worker` (`nest start --entryFile worker.main --watch`) automatically as its container command — it does not need to be started manually like the API dev server. On Docker Desktop for Windows, the first `nest start --watch` compile of a new entrypoint over the bind-mounted volume can take several minutes; this is a host-filesystem I/O characteristic, not a hang — check `docker compose logs video-worker` for progress (`Found 0 errors. Watching for file changes.` then Nest's startup log confirm it booted).
 
 ## Test Type Selection
 
@@ -149,12 +155,39 @@ NestJS with standard module structure. Source lives in `src/`, compiled output i
 - Each domain feature gets its own module (e.g., `UsersModule`, `VideosModule`) registered in `AppModule`
 - Controllers handle HTTP routing; Services hold business logic; both are scoped to their module
 
+## Videos, Object Storage, Queue & Worker
+
+Phase 03 adds video upload/processing on top of the auth/channels foundation (Phase 02). See `docs/phases/phase-03-videos/phase-03-videos.md` for the full plan and `docs/decisions/technical-decisions-phase-03-videos.md` for the underlying decisions (TD-01 through TD-08).
+
+**Module layout** (`src/videos/`):
+- `entities/video.entity.ts` — `Video` (`videos` table): `channel_id` (FK → `channels`), `slug` (unique, 10-char), `title`, `status` (enum `draft | processing | ready | error`), `mime_type`, `file_size_bytes`, `source_key`, `thumbnail_key`, `duration_seconds`, `metadata` (jsonb), `processing_error`, `upload_id`.
+- `videos.service.ts` / `videos.controller.ts` — upload handshake, status lookup, streaming/download redirects.
+- `slug.util.ts` — unique slug generation (`nanoid`, collision-retry — same shape as `channels/nickname.util.ts`).
+- `video.processor.ts` — the BullMQ job consumer (`@Processor('video-processing')`), registered **only** in `WorkerModule` (`src/worker.module.ts`), never in the API's `AppModule` — the worker runs as its own process/container (`video-worker`), not inside `nestjs-api`.
+
+**Supporting modules:**
+- `src/storage/` — `StorageService` (`@Global()` `StorageModule`), wraps the AWS SDK v3 S3 client against MinIO (`forcePathStyle: true`). Owns bucket bootstrap, presigned multipart-upload URLs, and presigned GET URLs (streaming/download).
+- `src/queue/` — `QueueModule`, BullMQ root connection (Redis) + the `video-processing` queue (`attempts: 3`, exponential backoff).
+- `src/worker.module.ts` + `src/worker.main.ts` — the worker's own bootstrap (`NestFactory.createApplicationContext`, no HTTP listener). Registers `Video`, `Channel`, and `User` in `TypeOrmModule.forFeature(...)` — TypeORM needs every entity reachable via a relation (`Video → Channel → User`) registered, even ones the worker never queries directly, or it fails at boot with `Entity metadata for ... was not found`.
+
+**HTTP contract** (`/videos`):
+- `POST /videos` (auth required) — pre-registers a draft owned by the caller's channel, initiates an S3 multipart upload, returns one presigned PUT URL per part.
+- `POST /videos/:id/complete-upload` (auth + ownership required) — completes the multipart upload, flips status to `processing`, enqueues the `video-processing` job.
+- `GET /videos/:slug` (public) — metadata; `streamUrl`/`downloadUrl` appear only once `status: ready`.
+- `GET /videos/:slug/stream` / `GET /videos/:slug/download` (public) — `302` redirect to a short-lived presigned GET URL (inline vs. `Content-Disposition: attachment`); MinIO/S3 serves `Range` requests directly (`206 Partial Content`) — the API is never in the byte-transfer path, for upload or playback.
+
+**Status lifecycle:** `draft` (created by `POST /videos`) → `processing` (multipart upload completed, job enqueued) → `ready` (worker extracted duration/metadata via `ffprobe` and generated a thumbnail via `ffmpeg`) | `error` (worker's BullMQ `failed` handler flips status only once `attemptsMade` reaches the configured max — transient failures retry automatically first).
+
+**New environment variables** (`.env.example`): `S3_ENDPOINT`, `S3_REGION`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_BUCKET`, `S3_FORCE_PATH_STYLE`, `PRESIGNED_URL_TTL_SECONDS`, `UPLOAD_PART_SIZE_BYTES`, `MAX_UPLOAD_SIZE_BYTES`, `REDIS_HOST`, `REDIS_PORT`.
+
+**FFmpeg:** installed via `apt` in `Dockerfile.dev` (not an npm-bundled binary) — both `nestjs-api` and `video-worker` share the same image, but only the worker actually invokes `ffmpeg`/`ffprobe` (via `fluent-ffmpeg`).
+
 ## Code Conventions
 
 - **TypeScript:** `nodenext` module resolution, `ES2023` target, `strictNullChecks` on, `noImplicitAny` off
 - **Decorators:** `emitDecoratorMetadata` + `experimentalDecorators` enabled — required for NestJS DI
 - **Prettier:** single quotes, trailing commas everywhere
-- **ESLint:** `no-explicit-any` allowed; `no-floating-promises` and `no-unsafe-argument` are warnings
+- **ESLint:** `no-explicit-any` allowed; `no-floating-promises` and `no-unsafe-argument` are warnings. The `no-unsafe-assignment` / `no-unsafe-member-access` / `no-unsafe-return` / `require-await` / `unbound-method` rules from `typescript-eslint`'s type-checked preset are relaxed to `off` **only** for test files (`**/*.spec.ts`, `**/*.integration-spec.ts`, `**/*.e2e-spec.ts`, `test/**/*.ts`) — they exist to protect production code paths, and test assertions routinely touch dynamically-typed values (supertest's `res.body` is `any`, Jest mocks lose method `this`-binding). Production code (`src/**`, excluding test files) is still held to the full type-checked rule set.
 
 ## REST Conventions
 

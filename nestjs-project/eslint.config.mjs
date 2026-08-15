@@ -32,4 +32,24 @@ export default tseslint.config(
       "prettier/prettier": ["error", { endOfLine: "auto" }],
     },
   },
+  {
+    // Test files constantly assert against dynamically-typed values (supertest's
+    // `res.body` is `any`, Jest mock instances lose their method's `this` binding,
+    // etc.) — these full type-checked rules exist to protect production code paths,
+    // not test assertions. Scoping the relaxation to test files (rather than
+    // disabling project-wide) keeps the rules enforced everywhere they matter.
+    files: [
+      '**/*.spec.ts',
+      '**/*.integration-spec.ts',
+      '**/*.e2e-spec.ts',
+      'test/**/*.ts',
+    ],
+    rules: {
+      '@typescript-eslint/no-unsafe-assignment': 'off',
+      '@typescript-eslint/no-unsafe-member-access': 'off',
+      '@typescript-eslint/no-unsafe-return': 'off',
+      '@typescript-eslint/require-await': 'off',
+      '@typescript-eslint/unbound-method': 'off',
+    },
+  },
 );
